@@ -72,7 +72,7 @@ const session = await joinWithFallback(joinSession, {
           },
           pin: {
             type: "boolean",
-            description: "Pin this memory so it ranks first in recall and is never auto-evicted.",
+            description: "Pin this memory: ranked first within each session-start preload section and never auto-evicted. Recall ranks by score, pin only breaks ties.",
           },
         },
         required: ["text"],
@@ -553,7 +553,7 @@ Reply schema: {"merges":[{"keep_id":"...","merge_ids":["..."],"merged_text":"...
     {
       name: "pin_memory",
       description:
-        "Pin a memory so it ranks first in recall and is never auto-evicted (or unpin it).",
+        "Pin a memory so it ranks first within each session-start preload section and is never auto-evicted (or unpin it). Recall ranks by relevance; pin only breaks score ties.",
       parameters: {
         type: "object",
         properties: {
@@ -573,7 +573,7 @@ Reply schema: {"merges":[{"keep_id":"...","merge_ids":["..."],"merged_text":"...
           if (!ok) return `No memory found with id '${args.id}'.`;
           return args.pinned === false
             ? `Unpinned memory (${args.id}).`
-            : `Pinned memory (${args.id}) — ranks first in recall, exempt from eviction.`;
+            : `Pinned memory (${args.id}) — ranked first within each preload section, exempt from eviction; recall ranks by score, pin breaks ties.`;
         } finally {
           db.close();
         }

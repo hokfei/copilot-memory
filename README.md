@@ -16,7 +16,7 @@ auto-capture is a non-goal for v1.
 remember(text) ──embed──▶ memory.db (memories + memory_vectors, sqlite)
 (Qwen3-Embedding-0.6B, 1024 dims, local GGUF — shared file, never copied)
 
-recall(query) ──embed (same QUERY_PREFIX)──▶ dot product, pinned first ──▶ top limit ──▶ max 2 per scope
+recall(query) ──embed (same QUERY_PREFIX)──▶ dot product, score desc (pin breaks ties) ──▶ top limit ──▶ prefer max 2 per scope
 ```
 
 Memories live in `memory.db` (sqlite via `node:sqlite`):
@@ -42,9 +42,10 @@ Three mechanics ported from the old keyword-based `opencode-memory-plugin`
   Re-remembering the same text refreshes the entry (latest scope/tags win,
   `updated_at` bumped, vector re-embedded) instead of duplicating. The key is
   global — the same text in another scope updates the one entry.
-- **Pinning**: pinned entries rank before all unpinned ones in `recall`
-  (then by score) and are never auto-evicted. Set via `remember(..., pin:true)`
-  or the `pin_memory` tool.
+- **Pinning**: `recall` ranks by score, with pin breaking exact ties only.
+  Pinned entries rank first within each session-start preload section (the
+  repo section renders before global) and are never auto-evicted.
+  Set via `remember(..., pin:true)` or the `pin_memory` tool.
 - **Near-duplicate supersession** (beyond exact-hash dedupe): on remember,
   the new row is compared against active rows in the SAME scope with
   IDF-weighted Jaccard over tokens (`lib/similarity.mjs`, threshold 0.45).
@@ -103,9 +104,9 @@ embedder and chat model are never resident at the same time (mutual
 | Tool | Purpose |
 | ---- | ------- |
 | `remember_memory` | Save a durable fact (`text` headline max 300 chars, `detail?` for reasons/evidence, `scope` default global, `tags`, `pin?`). Only what stays true in six months — never progress status, branch names, credentials, or repo-readable facts. Secrets rejected. Same text refreshes instead of duplicating; new entries past the 500/scope cap evict oldest unpinned. Past changes auto-classify as events (searchable, not preloaded). Renamed from `remember`. |
-| `recall_memory` | Semantic search over memories (`query`, `scope?`, `limit?`). Pinned entries rank first; returns headline + detail + kind. Renamed from `recall`. |
+| `recall_memory` | Semantic search over memories (`query`, `scope?`, `limit?`). Ranked by relevance score (pin breaks ties); returns headline + detail + kind. Renamed from `recall`. |
 | `forget_memory` | Delete by `id` directly; query form echoes the top match and needs `confirm:true` (two-step). Renamed from `forget`. |
-| `pin_memory` | Pin/unpin by `id` (`pinned` default true). Pinned ranks first in recall, exempt from eviction. |
+| `pin_memory` | Pin/unpin by `id` (`pinned` default true). Pinned ranks first within each preload section, exempt from eviction; in recall, pin breaks score ties. |
 | `list_memories` | Filterable browse (`scope?`, `tag?`, `limit?`), no embedding. |
 | `consolidate_memories` | On-demand LLM pass: dedupe, merge near-duplicates, flag contradictions. |
 | `bootstrap_instructions` | Draft a muse-instructions.md from project memories + top session hits. Text only — never writes into repos. |
@@ -241,34 +242,13 @@ future improvement 1 from the README."
 - "Suggested approach" is a starting point, not a specification. A simpler
   change that meets "Done when" is fine.
 
-### 1. Rank recall by relevance, not by pin
-
-**Problem.** `searchMemories` in `lib/search.mjs` sorts every pinned memory
-above every unpinned one, whatever the scores. With 5 pinned global memories and
-the default limit of 5, recall returns only those 5 and misses an exact match.
-`forget_memory` by query takes the first result of the same function, so it can
-select an unrelated pinned memory.
-
-**Suggested approach.** Sort by score and use the pin only to break ties. Keep
-pinned memories first in the session-start preload (`lib/preload.mjs`) and
-exempt from eviction, which is where pinning helps.
-
-**Also update.** The "pinned ranks first despite lower score" test in
-`scripts/test-memory.mjs`, the `pin_memory` description and reply in
-`extension.mjs`, and the README lines that say pinned entries rank first in
-recall.
-
-**Done when.** With 5 unrelated pinned memories and one unpinned exact match, a
-search with limit 5 returns the exact match first, and a search with limit 1
-returns only the exact match.
-
-### 2. Never delete a memory that was not shown first
+### 1. Never delete a memory that was not shown first
 
 **Problem.** `forget_memory` with `query` and `confirm: true` in the same call
 deletes the top match without showing it. A wrong match is lost for good.
 
-**Suggested approach.** Do item 1 first. Then make a query only list the best 3
-matches with their ids, and delete only by `id`. Remove the `confirm` parameter.
+**Suggested approach.** Make a query only list the best 3 matches with their
+ids, and delete only by `id`. Remove the `confirm` parameter.
 
 **Also update.** The `forget_memory` description in `extension.mjs` and its row
 in the Tools table.
@@ -276,7 +256,7 @@ in the Tools table.
 **Done when.** No call that passes only a query deletes anything, and deleting
 by `id` still works.
 
-### 3. Refuse secret values, not words about secrets
+### 2. Refuse secret values, not words about secrets
 
 **Problem.** `looksSecret` in `lib/quality.mjs` rejects any text containing a
 word such as "token", "password" or "credential", so ordinary facts cannot be
@@ -300,7 +280,7 @@ accepted:
 Known gap to mention in the README: a plain-word password ("my password is
 swordfish") is not caught.
 
-### 4. Do not silently delete old memories (low priority)
+### 3. Do not silently delete old memories (low priority)
 
 **Problem.** `enforceScopeCap` in `lib/store.mjs` permanently deletes the oldest
 unpinned memories once a scope passes 500. The oldest are often the basic facts.
