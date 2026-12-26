@@ -175,30 +175,28 @@ const session = await joinWithFallback(joinSession, {
     {
       name: "forget_memory",
       description:
-        "Delete a memory by id, or by query (deletes the single top match, only after confirmation).",
+        "Delete a memory by id (id wins when both id and query are given). With a query alone, lists 3 candidate matches with their ids (scope-diversity preference, like recall) and deletes nothing — call again with the chosen id to delete.",
       parameters: {
         type: "object",
         properties: {
           id: { type: "string", description: "Memory id to delete." },
           query: {
             type: "string",
-            description: "Alternatively, text to match the single top memory.",
-          },
-          confirm: {
-            type: "boolean",
-            description: "Required true when deleting by query: confirms the echoed match.",
+            description:
+              "Alternatively, text to search: lists 3 candidate matches with ids, deletes nothing. Then call again with the chosen id.",
           },
         },
       },
       handler: async (args) => {
         const db = openDb();
         try {
-          if (args.id) {
-            const ok = deleteMemory(db, args.id);
-            return ok ? `Forgot memory (${args.id}).` : `No memory found with id '${args.id}'.`;
+          const id = args.id == null ? "" : String(args.id).trim();
+          if (id) {
+            const ok = deleteMemory(db, id);
+            return ok ? `Forgot memory (${id}).` : `No memory found with id '${id}'.`;
           }
           const query = (args.query || "").trim();
-          if (!query) return "Give an id or a query to forget a memory.";
+          if (!query) return "Give an id to delete, or a query to list the best 3 matches first.";
           if (countMemories(db) === 0) return "No memories stored yet.";
           const withVecs = await loadScoredMemories(db, memoryDbPath);
           const queryVec = await embedQuery(query);
@@ -206,13 +204,10 @@ const session = await joinWithFallback(joinSession, {
           if (mismatch) {
             return `${mismatch} The embedding model changed — re-embed the store (see the memory extension README under Recovery), then try again.`;
           }
-          const [top] = searchMemories(withVecs, queryVec, 1);
-          if (!top) return "No matching memories found.";
-          if (args.confirm !== true) {
-            return `About to forget this memory:\n${formatMemory(top)}\nCall forget_memory again with id '${top.id}' (or query plus confirm:true) to delete it.`;
-          }
-          deleteMemory(db, top.id);
-          return `Forgot memory (${top.id}).`;
+          const matches = searchMemories(withVecs, queryVec, 3);
+          if (matches.length === 0) return "No matching memories found.";
+          const list = matches.map((m, i) => `[${i + 1}] ${formatMemory(m)}`).join("\n\n");
+          return `Best matches (nothing deleted). Call forget_memory with the id to delete:\n\n${list}`;
         } finally {
           db.close();
         }

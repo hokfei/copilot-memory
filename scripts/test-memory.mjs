@@ -281,7 +281,7 @@ try {
   const capped = searchMemories(withMeta, qv, 999);
   check("limit clamps to max", capped.length <= MAX_LIMIT, `got=${capped.length}`);
 
-  // Two-step forget safety: delete by id directly.
+  // Delete by id: forgetting by id removes that row.
   check("delete by id", deleteMemory(db, ids[2]) && getMemory(db, ids[2]) === null);
   check("delete unknown id is false", deleteMemory(db, "no-such-id") === false);
   check("count after delete", countMemories(db) === 2);
@@ -562,6 +562,186 @@ try {
     check("absorb keeps earliest created_at", survivor.created_at === "2020-01-01T00:00:00.000Z");
     deleteMemory(db, keepId);
     dropKindCache(testDb);
+  }
+
+  // forget_memory show-first: a query only lists the best 3 matches (with
+  // their ids) and deletes nothing; deletion happens only by id, and there
+  // is no confirm parameter. Source-snippet checks on the forget_memory
+  // block of extension.mjs (from `name: "forget_memory"` to
+  // `name: "list_memories"`), following the absorb pattern above. The
+  // start/end guards keep the negative checks from passing vacuously on an
+  // empty slice. No model/network.
+  // Behavioral checks below then EXECUTE the real handler: the handler text
+  // is extracted verbatim from the same block, built with new Function and
+  // injected dependencies (fresh throwaway db per call, stubbed loader/embed,
+  // real search/dims/store helpers), mirroring the absorb snippet pattern.
+  {
+    const { readFileSync } = await import("node:fs");
+    const extSrc = readFileSync(new URL("../extension.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const forgetAt = extSrc.indexOf('name: "forget_memory"');
+    check("forget_memory block present", forgetAt !== -1);
+    const listAt = forgetAt !== -1 ? extSrc.indexOf('name: "list_memories"', forgetAt) : -1;
+    check("forget_memory block ends before list_memories", listAt > forgetAt);
+    const forgetBlock = forgetAt !== -1 && listAt !== -1 ? extSrc.slice(forgetAt, listAt) : "";
+    check("forget_memory block has no confirm parameter definition", !forgetBlock.includes("confirm: {"));
+    check("forget_memory block has no args.confirm reference", !forgetBlock.includes("args.confirm"));
+    check("forget_memory block calls searchMemories(..., 3)", /searchMemories\([^)]*,\s*3\s*\)/.test(forgetBlock));
+    check("forget_memory block contains exactly one deleteMemory( call", forgetBlock.split("deleteMemory(").length - 1 === 1);
+    check("forget_memory block deletes by deleteMemory(db, id)", forgetBlock.includes("deleteMemory(db, id)"));
+    check("forget_memory block has if (id) branch", forgetBlock.indexOf("if (id)") >= 0);
+    check("forget_memory block deletes by id inside if (id) branch", forgetBlock.indexOf("deleteMemory(db, id)") > forgetBlock.indexOf("if (id)"));
+    check("forget_memory block deletes by id before query handling", forgetBlock.indexOf("deleteMemory(db, id)") < forgetBlock.indexOf("const query"));
+    check("forget_memory block has no DELETE FROM", !forgetBlock.includes("DELETE FROM"));
+
+    // Extract by brace-matching from a marker's opening brace, respecting
+    // strings/comments/template interpolations. Guards below must fail
+    // loudly if the markers move. Used for both the handler
+    // (`async (args) => {...}`) and production formatMemory.
+    const extractByBraceMatch = (src, marker) => {
+      const start = src.indexOf(marker);
+      if (start === -1) return "";
+      let depth = 0;
+      let mode = "code";
+      const tplStack = [];
+      for (let i = start; i < src.length; i++) {
+        const c = src[i];
+        const n = src[i + 1] ?? "";
+        if (mode === "code") {
+          if (c === "'") mode = "single";
+          else if (c === '"') mode = "double";
+          else if (c === "`") mode = "template";
+          else if (c === "/" && n === "/") { mode = "line"; i++; }
+          else if (c === "/" && n === "*") { mode = "blockComment"; i++; }
+          else if (c === "{") depth++;
+          else if (c === "}") {
+            depth--;
+            if (tplStack.length > 0 && depth < tplStack[tplStack.length - 1]) { tplStack.pop(); mode = "template"; }
+            else if (depth === 0) return src.slice(start, i + 1);
+          }
+        } else if (mode === "single") {
+          if (c === "\\") i++;
+          else if (c === "'") mode = "code";
+        } else if (mode === "double") {
+          if (c === "\\") i++;
+          else if (c === '"') mode = "code";
+        } else if (mode === "template") {
+          if (c === "\\") i++;
+          else if (c === "`") mode = "code";
+          else if (c === "$" && n === "{") { depth++; tplStack.push(depth); mode = "code"; i++; }
+        } else if (mode === "line") {
+          if (c === "\n") mode = "code";
+        } else if (mode === "blockComment") {
+          if (c === "*" && n === "/") { mode = "code"; i++; }
+        }
+      }
+      return "";
+    };
+    const handlerText = extractByBraceMatch(forgetBlock, "async (args) => {");
+    check("forget handler snippet extracted (async (args))", handlerText.includes("async (args)"), `len=${handlerText.length}`);
+    check("forget handler snippet contains deleteMemory", handlerText.includes("deleteMemory"));
+
+    // Extract the REAL production formatMemory from extension.mjs (pure:
+    // uses only its argument) with the same brace-matching scanner, and
+    // build it with new Function to inject into the handler below. Loud
+    // guards: never fall back to a stub silently if the marker moves or
+    // the built formatter does not render the probe id. A probe failure
+    // is recorded by check() (suite fails) while execution still uses the
+    // real formatter, so reply-contains-id checks below also fail loudly.
+    const formatMemoryText = extractByBraceMatch(extSrc, "function formatMemory(m) {");
+    check("forget handler production formatMemory extracted", formatMemoryText.includes("function formatMemory"), `len=${formatMemoryText.length}`);
+    let productionFormatMemory = null;
+    let probeRendered = "";
+    let probeError = "";
+    try {
+      productionFormatMemory = new Function(`${formatMemoryText}\nreturn formatMemory;`)();
+      probeRendered = productionFormatMemory({ id: "probe-id", text: "probe text", scope: "global", tags: [], pinned: false, kind: "fact", confirmed: 1, detail: "" });
+    } catch (err) {
+      probeError = err && err.message ? err.message : String(err);
+    }
+    check("forget handler production formatMemory renders probe id", probeRendered.includes("(probe-id)"), `rendered=${JSON.stringify(probeRendered)} error=${probeError}`);
+
+    const forgetDbPath = join(extRoot, ".test-forget-behavioral.db");
+    for (const p of [forgetDbPath, forgetDbPath + "-wal", forgetDbPath + "-shm"]) rmSync(p, { force: true });
+    try {
+      if (!handlerText.includes("async (args)") || !handlerText.includes("deleteMemory") || typeof productionFormatMemory !== "function") {
+        // Extraction/probe-build guards above already failed; record an
+        // explicit failure so this can never pass vacuously (or via a
+        // silent stub) if the handler/formatMemory markers move.
+        check("forget handler behavioral execution", false, "handler/formatMemory extraction or build failed; markers moved");
+      } else {
+        // Scores for the stubbed query vector [1, 0, 0]: alpha 1, beta 0.5,
+        // gamma 0, delta -1 (below gamma, so the handler's limit-3 truncates it).
+        const forgetFixtures = [
+          { text: "forget behavioral fixture alpha prefers TypeScript strict checks", scope: "global", vector: new Float32Array([1, 0, 0]) },
+          { text: "forget behavioral fixture beta deploys on the staging gate", scope: "project:forget-a", vector: new Float32Array([0.5, 0.5, 0]) },
+          { text: "forget behavioral fixture gamma penguins huddle in winter", scope: "project:forget-b", vector: new Float32Array([0, 1, 0]) },
+          { text: "forget behavioral fixture delta deep sea lanterns glow", scope: "project:forget-c", vector: new Float32Array([-1, 0, 0]) },
+        ];
+        let forgetIds = [];
+        let fixtureMemories = [];
+        {
+          const seedDb = openDb(forgetDbPath);
+          try {
+            forgetIds = forgetFixtures.map((f) => { const fid = insertMemory(seedDb, f); insertVector(seedDb, fid, f.vector); return fid; });
+            fixtureMemories = forgetIds.map((fid, i) => {
+              const r = getMemory(seedDb, fid);
+              return { id: r.id, text: r.text, scope: r.scope, tags: r.tags, pinned: r.pinned, kind: r.kind, detail: r.detail, confirmed: r.confirmed, source_session: r.source_session, created_at: r.created_at, updated_at: r.updated_at, vector: forgetFixtures[i].vector };
+            });
+          } finally { seedDb.close(); }
+        }
+        const [forgetIdA, forgetIdB, forgetIdC, forgetIdD] = forgetIds;
+        check("forget handler fixtures inserted into throwaway db", forgetIds.length === 4, `got=${forgetIds.length}`);
+        // Injected openDb ignores the handler's zero-arg call and opens the
+        // throwaway file fresh each time (the handler closes its own handle).
+        const buildForgetHandler = new Function(
+          "openDb", "loadScoredMemories", "memoryDbPath", "embedQuery", "dimsMismatch",
+          "searchMemories", "countMemories", "deleteMemory", "formatMemory",
+          `return (${handlerText});`
+        );
+        const forgetHandler = buildForgetHandler(
+          () => openDb(forgetDbPath),
+          async () => fixtureMemories,
+          forgetDbPath,
+          async () => new Float32Array([1, 0, 0]),
+          dimsMismatch,
+          searchMemories,
+          countMemories,
+          deleteMemory,
+          productionFormatMemory
+        );
+        const reopenCount = () => { const d = openDb(forgetDbPath); try { return countMemories(d); } finally { d.close(); } };
+        const reopenGet = (fid) => { const d = openDb(forgetDbPath); try { return getMemory(d, fid); } finally { d.close(); } };
+
+        // (1) Query alone: lists the best 3 matches (alpha, beta, gamma),
+        // truncates delta (lowest score), and deletes nothing.
+        const replyQuery = await forgetHandler({ query: "forget behavioral fixture" });
+        check("forget handler query reply contains alpha, beta and gamma ids", replyQuery.includes(forgetIdA) && replyQuery.includes(forgetIdB) && replyQuery.includes(forgetIdC), `reply=${JSON.stringify(replyQuery)}`);
+        check("forget handler query truncates at best 3 (excludes delta)", !replyQuery.includes(forgetIdD), `reply=${JSON.stringify(replyQuery)}`);
+        check("forget handler query reply says nothing deleted", replyQuery.includes("nothing deleted") && !replyQuery.includes("Forgot memory"), `reply=${JSON.stringify(replyQuery)}`);
+        check("forget handler query leaves countMemories at 4 after reopen", reopenCount() === 4, `count=${reopenCount()}`);
+
+        // (2) Query + confirm:true: confirm is ignored, still deletes nothing.
+        const replyConfirm = await forgetHandler({ query: "forget behavioral fixture", confirm: true });
+        check("forget handler confirm:true reply contains alpha, beta and gamma ids and excludes delta", replyConfirm.includes(forgetIdA) && replyConfirm.includes(forgetIdB) && replyConfirm.includes(forgetIdC) && !replyConfirm.includes(forgetIdD), `reply=${JSON.stringify(replyConfirm)}`);
+        check("forget handler confirm:true reply says nothing deleted", replyConfirm.includes("nothing deleted") && !replyConfirm.includes("Forgot memory"), `reply=${JSON.stringify(replyConfirm)}`);
+        check("forget handler confirm:true leaves countMemories at 4 after reopen", reopenCount() === 4, `count=${reopenCount()}`);
+        check("forget handler confirm:true reply matches query-alone reply", replyConfirm === replyQuery);
+
+        // (3) By id: deletes exactly that row, the other three remain.
+        const replyId = await forgetHandler({ id: forgetIdB });
+        check("forget handler id reply is Forgot memory (id)", replyId === `Forgot memory (${forgetIdB}).`, `reply=${JSON.stringify(replyId)}`);
+        check("forget handler id deletes exactly that row", reopenGet(forgetIdB) === null);
+        check("forget handler id leaves the other 3 rows", reopenCount() === 3 && reopenGet(forgetIdA) !== null && reopenGet(forgetIdC) !== null && reopenGet(forgetIdD) !== null, `count=${reopenCount()}`);
+
+        // (4) Id + query: id wins (gamma by id, not alpha the query top match).
+        const replyIdQuery = await forgetHandler({ id: forgetIdC, query: "forget behavioral fixture" });
+        check("forget handler id+query reply is Forgot memory (id)", replyIdQuery === `Forgot memory (${forgetIdC}).`, `reply=${JSON.stringify(replyIdQuery)}`);
+        check("forget handler id+query deletes by id not by query top", reopenGet(forgetIdC) === null && reopenGet(forgetIdA) !== null && reopenGet(forgetIdD) !== null, `gamma=${reopenGet(forgetIdC) !== null} alpha=${reopenGet(forgetIdA) !== null} delta=${reopenGet(forgetIdD) !== null}`);
+        check("forget handler id+query leaves countMemories at 2 after reopen", reopenCount() === 2, `count=${reopenCount()}`);
+      }
+    } finally {
+      for (const p of [forgetDbPath, forgetDbPath + "-wal", forgetDbPath + "-shm"]) rmSync(p, { force: true });
+    }
   }
 
   // prepareImportItems (backfill): only secret-looking items are skipped; long text is kept.
