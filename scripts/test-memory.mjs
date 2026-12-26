@@ -308,22 +308,47 @@ try {
     ids[0] === memoryIdFor(fixtures[0].text) && normalizeText("  A  B ") === "a b"
   );
 
-  // Pinning: setPinned round-trip + pinned ranks first regardless of score.
+  // Pinning: setPinned round-trip + relevance score ranks first; pin only breaks ties.
   check("setPinned unknown id is false", setPinned(db, "no-such-id", true) === false);
   check("setPinned works", setPinned(db, ids[1], true) === true);
   check("pinned flag round-trips", getMemory(db, ids[1]).pinned === true);
-  const ranked = searchMemories(
+  // Done-when: 5 pinned orthogonal memories (score 0) must not crowd out
+  // 1 unpinned exact match (score 1) for query [1, 0].
+  const relevancePool = [
+    { id: "pinned-1", text: "pinned-1", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+    { id: "pinned-2", text: "pinned-2", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+    { id: "pinned-3", text: "pinned-3", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+    { id: "pinned-4", text: "pinned-4", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+    { id: "pinned-5", text: "pinned-5", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+    { id: "exact-match", text: "exact-match", scope: "global", tags: [], pinned: false, vector: new Float32Array([1, 0]) },
+  ];
+  const relevanceQuery = new Float32Array([1, 0]);
+  const ranked5 = searchMemories(relevancePool, relevanceQuery, 5);
+  check(
+    "relevance beats pinned: exact match first at limit 5",
+    ranked5.length === 5 && ranked5[0].id === "exact-match" && ranked5[0].pinned === false,
+    JSON.stringify(ranked5.map((r) => r.id))
+  );
+  const ranked1 = searchMemories(relevancePool, relevanceQuery, 1);
+  check(
+    "relevance beats pinned: only exact match at limit 1",
+    ranked1.length === 1 && ranked1[0].id === "exact-match",
+    JSON.stringify(ranked1.map((r) => r.id))
+  );
+  // Tie-break: identical vectors/scores, unpinned listed first so input
+  // order alone cannot produce the pinned-first result.
+  const tied = searchMemories(
     [
-      { id: "u", text: "u", scope: "global", tags: [], pinned: false, vector: new Float32Array([1, 0]) },
-      { id: "p", text: "p", scope: "global", tags: [], pinned: true, vector: new Float32Array([0, 1]) },
+      { id: "tie-unpinned", text: "tie-unpinned", scope: "global", tags: [], pinned: false, vector: new Float32Array([1, 0]) },
+      { id: "tie-pinned", text: "tie-pinned", scope: "global", tags: [], pinned: true, vector: new Float32Array([1, 0]) },
     ],
     new Float32Array([1, 0]),
     2
   );
   check(
-    "pinned ranks first despite lower score",
-    ranked.length === 2 && ranked[0].id === "p" && ranked[0].pinned === true,
-    JSON.stringify(ranked.map((r) => r.id))
+    "pinned breaks score tie: pinned first on identical score",
+    tied.length === 2 && tied[0].id === "tie-pinned" && tied[0].pinned === true && tied[1].id === "tie-unpinned",
+    JSON.stringify(tied.map((r) => r.id))
   );
 
   // Per-scope cap: oldest unpinned evicted first, pinned exempt.
