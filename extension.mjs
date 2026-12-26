@@ -2,7 +2,7 @@ import { joinSession } from "@github/copilot-sdk/extension";
 import { basename } from "node:path";
 import { embedQuery, embedDocuments } from "./lib/embed.mjs";
 import { loadScoredMemories } from "./lib/vectors.mjs";
-import { looksSecret, headlineTooLong, HEADLINE_CAP } from "./lib/quality.mjs";
+import { looksLikeSecretValue, headlineTooLong, HEADLINE_CAP } from "./lib/quality.mjs";
 import { resolveRepo, repoScope, buildPreload, auditHook, joinWithFallback, MAX_INJECT_CHARS } from "./lib/preload.mjs";
 import { memoryDbPath, hookAuditPath } from "./lib/paths.mjs";
 import {
@@ -50,7 +50,8 @@ const session = await joinWithFallback(joinSession, {
         "progress/task/review status, branch names, credentials, or anything readable from the repo. " +
         "Headline `text` is capped at 300 chars; put reasons, examples, and evidence in `detail` " +
         "(searchable and returned by recall, never preloaded). Past changes are auto-classified " +
-        "as events and stay searchable but out of the preload. Secrets are rejected. " +
+        "as events and stay searchable but out of the preload. Secret values are rejected; " +
+        "plain words about secrets (such as 'password reset emails') are fine. " +
         "Scope defaults to global; use project:<name> for project-specific memories. " +
         "Re-remembering the same text refreshes the existing entry instead of duplicating it.",
       parameters: {
@@ -81,8 +82,10 @@ const session = await joinWithFallback(joinSession, {
         const text = (args.text || "").trim();
         if (!text) return "Give a non-empty text to remember.";
         const detail = typeof args.detail === "string" ? args.detail.trim() : "";
-        if (looksSecret(text) || (detail && looksSecret(detail))) {
-          return "Refused: text looks like it contains a secret (password, token, key, credential, or credentialed connection string). Never store secrets in memory.";
+        const SECRET_REFUSAL =
+          "Refused: text looks like it contains a secret value (a key/token/password value, a credentialed connection string, or a private key). Words about secrets are fine, but never store secret values in memory.";
+        if (looksLikeSecretValue(text) || (detail && looksLikeSecretValue(detail))) {
+          return SECRET_REFUSAL;
         }
         if (headlineTooLong(text)) {
           return `Refused: headline is ${text.length} chars (cap ${HEADLINE_CAP}). Shorten the headline and move reasons/examples/evidence into detail.`;
@@ -94,6 +97,27 @@ const session = await joinWithFallback(joinSession, {
         const tags = Array.isArray(args.tags)
           ? args.tags.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim())
           : [];
+        const scopeValue = scope.startsWith("project:") ? scope.slice("project:".length) : scope;
+        const joinSmart = (a, b) => {
+          if (!a) return b;
+          if (!b) return a;
+          const last = a[a.length - 1];
+          const first = b[0];
+          const firstToken = (b.trim().split(/\s+/)[0] || "").toLowerCase();
+          const unitShaped = /^\d+(?:ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|px|em|rem|ch|vw|vh|kb|mb|gb|tb|rps|bps)?$/i.test(firstToken);
+          const valueFragment = /^\d+[a-z]/.test(firstToken) && firstToken.length <= 4 && !unitShaped;
+          const glueIt =
+            (/[A-Za-z]/.test(last) && valueFragment) ||
+            (/[.!?]/.test(last) && valueFragment) ||
+            (/\d/.test(last) && /\d/.test(first));
+          return glueIt ? a + b : a + " " + b;
+        };
+        const glue = (fields) => fields.filter(Boolean).reduce((acc, f) => joinSmart(acc, f), "");
+        const gluedNoScope = glue([text, detail, ...tags]);
+        const gluedFields = joinSmart(gluedNoScope, scopeValue);
+        if (tags.some((t) => looksLikeSecretValue(t)) || (typeof args.scope === "string" && looksLikeSecretValue(args.scope)) || looksLikeSecretValue([text, detail, ...tags, scope].join(" ")) || looksLikeSecretValue(gluedFields) || looksLikeSecretValue(gluedNoScope)) {
+          return SECRET_REFUSAL;
+        }
         const vec = (await embedDocuments([text]))[0];
         const db = openDb();
         try {
