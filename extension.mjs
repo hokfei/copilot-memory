@@ -17,7 +17,7 @@ import {
   deleteMemory,
   updateMemoryMeta,
   setPinned,
-  enforceScopeCap,
+  overScopeCap,
   DEFAULT_SCOPE_CAP,
   listMemories,
   countMemories,
@@ -73,7 +73,7 @@ const session = await joinWithFallback(joinSession, {
           },
           pin: {
             type: "boolean",
-            description: "Pin this memory: ranked first within each session-start preload section and never auto-evicted. Recall ranks by score, pin only breaks ties.",
+            description: "Pin this memory: ranked first within each session-start preload section. Recall ranks by score, pin only breaks ties.",
           },
         },
         required: ["text"],
@@ -132,14 +132,22 @@ const session = await joinWithFallback(joinSession, {
           if (!created) {
             const conf = getMemory(db, id)?.confirmed ?? 1;
             const reviveNote = revived ? ` Re-activated hidden memory; retired newer wording (${retiredId}).` : "";
-            return `Confirmed existing memory (${id}) [${scope}] — recorded ${conf} time${conf === 1 ? "" : "s"}; no duplicate created.${reviveNote}`;
+            const overRefresh = overScopeCap(db, scope, DEFAULT_SCOPE_CAP);
+            const refreshNote =
+              overRefresh > 0
+                ? ` (warning: scope '${scope}' is over the ${DEFAULT_SCOPE_CAP}-entry soft cap by ${overRefresh} — nothing was deleted; run consolidate_memories to merge near-duplicates)`
+                : "";
+            return `Confirmed existing memory (${id}) [${scope}] — recorded ${conf} time${conf === 1 ? "" : "s"}; no duplicate created.${reviveNote}${refreshNote}`;
           }
           const sup = applySupersession(db, id, text, scope);
           const supNote = sup
             ? ` Superseded near-duplicate (${sup.supersededId}, similarity ${sup.score.toFixed(2)}).`
             : "";
-          const evicted = enforceScopeCap(db, scope, DEFAULT_SCOPE_CAP);
-          const note = evicted > 0 ? ` (evicted ${evicted} oldest unpinned entr${evicted === 1 ? "y" : "ies"} over the ${DEFAULT_SCOPE_CAP}/scope cap)` : "";
+          const over = overScopeCap(db, scope, DEFAULT_SCOPE_CAP);
+          const note =
+            over > 0
+              ? ` (warning: scope '${scope}' is over the ${DEFAULT_SCOPE_CAP}-entry soft cap by ${over} — nothing was deleted; run consolidate_memories to merge near-duplicates)`
+              : "";
           return `Remembered (${id}) [${scope}]${args.pin ? " 📌" : ""}.${supNote}${note}`;
         } finally {
           db.close();
@@ -572,7 +580,7 @@ Reply schema: {"merges":[{"keep_id":"...","merge_ids":["..."],"merged_text":"...
     {
       name: "pin_memory",
       description:
-        "Pin a memory so it ranks first within each session-start preload section and is never auto-evicted (or unpin it). Recall ranks by relevance; pin only breaks score ties.",
+        "Pin a memory so it ranks first within each session-start preload section (or unpin it). Recall ranks by relevance; pin only breaks score ties.",
       parameters: {
         type: "object",
         properties: {
@@ -592,7 +600,7 @@ Reply schema: {"merges":[{"keep_id":"...","merge_ids":["..."],"merged_text":"...
           if (!ok) return `No memory found with id '${args.id}'.`;
           return args.pinned === false
             ? `Unpinned memory (${args.id}).`
-            : `Pinned memory (${args.id}) — ranked first within each preload section, exempt from eviction; recall ranks by score, pin breaks ties.`;
+            : `Pinned memory (${args.id}) — ranked first within each preload section; recall ranks by score, pin breaks ties.`;
         } finally {
           db.close();
         }

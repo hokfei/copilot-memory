@@ -3,13 +3,16 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { extRoot } from "../lib/paths.mjs";
+// NOTE: overScopeCap is intentionally NOT in this static import list.
+// Importing a not-yet-existing named ESM export throws at load time and
+// would crash the whole suite; the cap blocks below import it dynamically
+// and typeof-guard it so a missing export is FAIL lines, not a crash.
 import {
   openDb,
   insertMemory,
   insertVector,
   upsertMemory,
   setPinned,
-  enforceScopeCap,
   normalizeText,
   normalizeScope,
   isValidScope,
@@ -558,8 +561,13 @@ try {
     JSON.stringify(tied.map((r) => r.id))
   );
 
-  // Per-scope cap: oldest unpinned evicted first, pinned exempt.
+  // Per-scope cap (do-not-silently-delete): overScopeCap only REPORTS how
+  // far over the cap a scope is; it must delete nothing — not the oldest
+  // unpinned entry, not the pinned keeper. Dynamic import + typeof guard
+  // (see top-of-file note) so a missing export is FAIL lines, not a crash;
+  // every check below requires the function to exist.
   check("unpin works", setPinned(db, ids[1], false) === true);
+  const { overScopeCap: realOverScopeCap } = await import("../lib/store.mjs");
   const capDb = openDb(testDb + ".cap");
   try {
     const mk = (t) => {
@@ -569,18 +577,41 @@ try {
     };
     const c1 = mk("cap oldest unpinned entry one");
     const c2 = mk("cap pinned keeper entry two");
-    const c3 = mk("cap newest unpinned entry three");
     setPinned(capDb, c2, true);
     // Force distinct created_at ordering (ISO strings sort lexicographically).
     capDb.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", c1);
     capDb.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run("2020-01-02T00:00:00.000Z", c2);
+    check(
+      "overScopeCap under limit is 0 (2 entries, cap 5)",
+      typeof realOverScopeCap === "function" && realOverScopeCap(capDb, "global", 5) === 0,
+      `typeof overScopeCap=${typeof realOverScopeCap} count=${countScopeMemories(capDb, "global")}`
+    );
+    const c3 = mk("cap newest unpinned entry three");
     capDb.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run("2020-01-03T00:00:00.000Z", c3);
-    const evicted = enforceScopeCap(capDb, "global", 2);
-    check("cap evicts oldest unpinned", evicted === 1, `evicted=${evicted}`);
-    check("cap count enforced", countScopeMemories(capDb, "global") === 2);
-    check("cap keeps pinned", getMemory(capDb, c2) !== null);
-    check("cap drops oldest", getMemory(capDb, c1) === null && getVector(capDb, c1) === null);
-    check("cap under limit evicts nothing", enforceScopeCap(capDb, "global", 5) === 0);
+    check(
+      "overScopeCap over limit is 1 (3 entries, cap 2)",
+      typeof realOverScopeCap === "function" && realOverScopeCap(capDb, "global", 2) === 1,
+      `typeof overScopeCap=${typeof realOverScopeCap} count=${countScopeMemories(capDb, "global")}`
+    );
+    // Nothing deleted by the calls above: count, oldest, and pinned all
+    // remain. typeof-guarded like the checks above, so these cannot pass
+    // vacuously on a missing export that never got called.
+    check(
+      "overScopeCap deletes nothing: scope count still 3",
+      typeof realOverScopeCap === "function" && countScopeMemories(capDb, "global") === 3,
+      `typeof overScopeCap=${typeof realOverScopeCap} count=${countScopeMemories(capDb, "global")}`
+    );
+    check("overScopeCap deletes nothing: oldest entry still exists", typeof realOverScopeCap === "function" && getMemory(capDb, c1) !== null);
+    check("overScopeCap deletes nothing: pinned entry still exists", typeof realOverScopeCap === "function" && getMemory(capDb, c2) !== null);
+    // Superseded rows are audit history, not active entries: marking c1
+    // superseded_by c3 (direct SQL, mirroring applySupersession's UPDATE)
+    // drops the active count from 3 to the cap of 2, so over is now 0.
+    capDb.prepare("UPDATE memories SET superseded_by = ? WHERE id = ?").run(c3, c1);
+    check(
+      "overScopeCap after supersession is 0 (2 active entries, cap 2)",
+      typeof realOverScopeCap === "function" && realOverScopeCap(capDb, "global", 2) === 0,
+      `typeof overScopeCap=${typeof realOverScopeCap} count=${countScopeMemories(capDb, "global")}`
+    );
   } finally {
     capDb.close();
     rmSync(testDb + ".cap", { force: true });
@@ -961,11 +992,17 @@ try {
   // (the handler checks only text/detail there). Guards fail loudly if
   // the extraction markers move. Each refusal case uses a DISTINCT
   // benign text so a wrongly accepted insert cannot hide behind content
-  // dedupe of the baseline text.
+  // dedupe of the baseline text. Both cap-function names are injected
+  // (dynamically imported, typeof-guarded) so the verbatim snippet builds
+  // against the handler before and after the enforce->over rename; the
+  // cap=2 companion block below pins the new name's behavior. This block
+  // keeps the real DEFAULT_SCOPE_CAP (500), far above its row counts.
   {
     const { readFileSync } = await import("node:fs");
     const { looksLikeSecretValue: realLooksLikeSecretValue, headlineTooLong: realHeadlineTooLong, HEADLINE_CAP } =
       await import("../lib/quality.mjs");
+    const { enforceScopeCap: realEnforceScopeCap, overScopeCap: realOverScopeCap } =
+      await import("../lib/store.mjs");
     const extSrc = readFileSync(new URL("../extension.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
     const rememberAt = extSrc.indexOf('name: "remember_memory"');
     check("remember_memory block present", rememberAt !== -1);
@@ -1033,7 +1070,7 @@ try {
         try {
           const buildRememberHandler = new Function(
             "openDb", "upsertMemory", "insertVector", "getMemory", "applySupersession",
-            "enforceScopeCap", "normalizeScope", "isValidScope", "countScopeMemories",
+            "enforceScopeCap", "overScopeCap", "normalizeScope", "isValidScope", "countScopeMemories",
             "embedDocuments", "looksLikeSecretValue", "headlineTooLong",
             "HEADLINE_CAP", "DEFAULT_SCOPE_CAP",
             `return (${rememberHandlerText});`
@@ -1044,7 +1081,8 @@ try {
             insertVector,
             getMemory,
             applySupersession,
-            enforceScopeCap,
+            typeof realEnforceScopeCap === "function" ? realEnforceScopeCap : undefined,
+            typeof realOverScopeCap === "function" ? realOverScopeCap : undefined,
             normalizeScope,
             isValidScope,
             typeof countScopeMemories === "function" ? countScopeMemories : undefined,
@@ -1263,6 +1301,195 @@ try {
       }
     } finally {
       for (const p of [rememberSecretDbPath, rememberSecretDbPath + "-wal", rememberSecretDbPath + "-shm"]) rmSync(p, { force: true });
+    }
+  }
+
+  // remember_memory over-cap warning (do-not-silently-delete): EXECUTE
+  // the real handler extracted verbatim (mirroring the secret-guard block
+  // above), but with DEFAULT_SCOPE_CAP injected as the literal 2 instead
+  // of the real 500, so the 3rd global entry crosses the cap. At/under
+  // cap: plain Remembered reply, no warning. Over cap: reply mentions
+  // the cap and suggests consolidate_memories, and NOTHING is deleted
+  // (reopened count stays 3). overScopeCap is dynamically imported and
+  // typeof-guarded (undefined when missing) so checks FAIL, not crash;
+  // enforceScopeCap is deliberately not injected here.
+  {
+    const { readFileSync } = await import("node:fs");
+    const { looksLikeSecretValue: realLooksLikeSecretValue, headlineTooLong: realHeadlineTooLong, HEADLINE_CAP } =
+      await import("../lib/quality.mjs");
+    const storeNamespace = await import("../lib/store.mjs");
+    const { overScopeCap: realOverScopeCap, applySupersession: realApplySupersession } = storeNamespace;
+    const extSrc = readFileSync(new URL("../extension.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const storeSrc = readFileSync(new URL("../lib/store.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    // Source checks, forget-block style: presence guards first so the
+    // negative check cannot pass vacuously on an empty/wrong slice.
+    check("store source read for cap source checks", storeSrc.includes("export function countScopeMemories"));
+    check("extension source read for cap source checks", extSrc.includes('name: "remember_memory"'));
+    check("store module surface does not export enforceScopeCap", !("enforceScopeCap" in storeNamespace) === true);
+    const rememberAt = extSrc.indexOf('name: "remember_memory"');
+    const recallAt = rememberAt !== -1 ? extSrc.indexOf('name: "recall_memory"', rememberAt) : -1;
+    const rememberBlock = rememberAt !== -1 && recallAt > rememberAt ? extSrc.slice(rememberAt, recallAt) : "";
+    check("extension remember block contains overScopeCap(db, scope", rememberBlock.includes("overScopeCap(db, scope"));
+    const mineSrc = readFileSync(new URL("./mine.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const importStagedAt = mineSrc.indexOf("export async function importStaged");
+    const runImportAt = importStagedAt !== -1 ? mineSrc.indexOf("async function runImport", importStagedAt) : -1;
+    check("importStaged warns over soft cap: mine source contains export async function importStaged", importStagedAt !== -1);
+    check("importStaged warns over soft cap: mine source contains async function runImport after importStaged", runImportAt > importStagedAt);
+    const importStagedBlock = importStagedAt !== -1 && runImportAt > importStagedAt ? mineSrc.slice(importStagedAt, runImportAt) : "";
+    check("importStaged warns over soft cap via overScopeCap(db, scope, DEFAULT_SCOPE_CAP)", importStagedBlock.includes("overScopeCap(db, scope, DEFAULT_SCOPE_CAP)"), `len=${importStagedBlock.length}`);
+    check("importStaged warns over soft cap only when over > 0", importStagedBlock.includes("over > 0"), `len=${importStagedBlock.length}`);
+    check("importStaged warns over soft cap for normalizeScope(it.scope scopes", importStagedBlock.includes("normalizeScope(it.scope"), `len=${importStagedBlock.length}`);
+    check("importStaged warns over soft cap via console.warn", importStagedBlock.includes("console.warn"), `len=${importStagedBlock.length}`);
+    check("importStaged warns over soft cap text contains soft cap", importStagedBlock.includes("soft cap"), `len=${importStagedBlock.length}`);
+    // Same brace-matching extractor as the forget/secret blocks above.
+    const extractByBraceMatch = (src, marker) => {
+      const start = src.indexOf(marker);
+      if (start === -1) return "";
+      let depth = 0;
+      let mode = "code";
+      const tplStack = [];
+      for (let i = start; i < src.length; i++) {
+        const c = src[i];
+        const n = src[i + 1] ?? "";
+        if (mode === "code") {
+          if (c === "'") mode = "single";
+          else if (c === '"') mode = "double";
+          else if (c === "`") mode = "template";
+          else if (c === "/" && n === "/") { mode = "line"; i++; }
+          else if (c === "/" && n === "*") { mode = "blockComment"; i++; }
+          else if (c === "{") depth++;
+          else if (c === "}") {
+            depth--;
+            if (tplStack.length > 0 && depth < tplStack[tplStack.length - 1]) { tplStack.pop(); mode = "template"; }
+            else if (depth === 0) return src.slice(start, i + 1);
+          }
+        } else if (mode === "single") {
+          if (c === "\\") i++;
+          else if (c === "'") mode = "code";
+        } else if (mode === "double") {
+          if (c === "\\") i++;
+          else if (c === '"') mode = "code";
+        } else if (mode === "template") {
+          if (c === "\\") i++;
+          else if (c === "`") mode = "code";
+          else if (c === "$" && n === "{") { depth++; tplStack.push(depth); mode = "code"; i++; }
+        } else if (mode === "line") {
+          if (c === "\n") mode = "code";
+        } else if (mode === "blockComment") {
+          if (c === "*" && n === "/") { mode = "code"; i++; }
+        }
+      }
+      return "";
+    };
+    const capHandlerText = extractByBraceMatch(rememberBlock, "async (args) => {");
+    check("remember cap handler snippet extracted (async (args))", capHandlerText.includes("async (args)"), `len=${capHandlerText.length}`);
+    check(
+      "remember cap handler snippet is the secret-guard/upsert path",
+      capHandlerText.includes("looksLikeSecretValue") && capHandlerText.includes("upsertMemory"),
+      `len=${capHandlerText.length}`
+    );
+
+    const rememberCapDbPath = join(extRoot, ".test-remember-cap.db");
+    for (const p of [rememberCapDbPath, rememberCapDbPath + "-wal", rememberCapDbPath + "-shm"]) rmSync(p, { force: true });
+    try {
+      let capHandler = null;
+      if (!capHandlerText.includes("async (args)") || !capHandlerText.includes("looksLikeSecretValue") || !capHandlerText.includes("upsertMemory")) {
+        // Snippet guards above already failed; record an explicit failure
+        // so this can never pass vacuously if the handler markers move.
+        check("remember cap handler behavioral execution", false, "handler snippet extraction failed; markers moved");
+      } else {
+        let buildError = "";
+        try {
+          const buildCapHandler = new Function(
+            "openDb", "upsertMemory", "insertVector", "getMemory", "applySupersession",
+            "overScopeCap", "normalizeScope", "isValidScope", "countScopeMemories",
+            "embedDocuments", "looksLikeSecretValue", "headlineTooLong",
+            "HEADLINE_CAP", "DEFAULT_SCOPE_CAP",
+            `return (${capHandlerText});`
+          );
+          capHandler = buildCapHandler(
+            () => openDb(rememberCapDbPath),
+            upsertMemory,
+            insertVector,
+            getMemory,
+            realApplySupersession,
+            typeof realOverScopeCap === "function" ? realOverScopeCap : undefined,
+            normalizeScope,
+            isValidScope,
+            typeof countScopeMemories === "function" ? countScopeMemories : undefined,
+            async () => [new Float32Array([1, 0, 0])],
+            realLooksLikeSecretValue,
+            realHeadlineTooLong,
+            HEADLINE_CAP,
+            2
+          );
+        } catch (err) {
+          buildError = err && err.message ? err.message : String(err);
+        }
+        check("remember cap handler built from extracted snippet", typeof capHandler === "function", `error=${buildError}`);
+      }
+      if (typeof capHandler === "function") {
+        const reopenCapCount = () => { const d = openDb(rememberCapDbPath); try { return countMemories(d); } finally { d.close(); } };
+        // A throwing handler surfaces as a __THREW__ reply (FAIL below)
+        // instead of crashing the suite before cleanup/reporting.
+        const callCapRemember = async (args) => {
+          try { return await capHandler(args); }
+          catch (err) { return `__THREW__: ${err && err.message ? err.message : String(err)}`; }
+        };
+
+        // Three distinct benign facts in global scope (disjoint vocabularies:
+        // no exact-text dedupe, no near-duplicate supersession). Cap is 2:
+        // entries 1-2 are at/under cap, entry 3 is 1 over.
+        const replyCap1 = await callCapRemember({ text: "the workshop bicycles are stored beside the loading dock", scope: "global" });
+        check(
+          "remember cap handler first reply starts Remembered with no cap warning",
+          replyCap1.startsWith("Remembered") && !replyCap1.includes("cap") && !replyCap1.includes("consolidate_memories"),
+          `reply=${JSON.stringify(replyCap1)}`
+        );
+        const replyCap2 = await callCapRemember({ text: "the quarterly procurement budget travels through review boards", scope: "global" });
+        check(
+          "remember cap handler second reply starts Remembered with no cap warning",
+          replyCap2.startsWith("Remembered") && !replyCap2.includes("cap") && !replyCap2.includes("consolidate_memories"),
+          `reply=${JSON.stringify(replyCap2)}`
+        );
+        const replyCap3 = await callCapRemember({ text: "the harbour ferry timetables change during winter storms", scope: "global" });
+        check(
+          "remember cap handler third reply starts Remembered and mentions cap",
+          replyCap3.startsWith("Remembered") && replyCap3.includes("cap"),
+          `reply=${JSON.stringify(replyCap3)}`
+        );
+        check(
+          "remember cap handler third reply suggests consolidate_memories",
+          replyCap3.includes("consolidate_memories"),
+          `reply=${JSON.stringify(replyCap3)}`
+        );
+        check(
+          "remember cap handler deletes nothing: reopened count still 3",
+          typeof realOverScopeCap === "function" && reopenCapCount() === 3,
+          `typeof overScopeCap=${typeof realOverScopeCap} count=${reopenCapCount()}`
+        );
+        // Refresh path (!created): re-remembering the first fact's exact
+        // text confirms the existing row instead of creating a new one,
+        // but the scope is still over cap, so the warning must appear.
+        const replyCapRefresh = await callCapRemember({ text: "the workshop bicycles are stored beside the loading dock", scope: "global" });
+        check(
+          "remember cap handler refresh reply starts Confirmed existing memory",
+          replyCapRefresh.startsWith("Confirmed existing memory"),
+          `reply=${JSON.stringify(replyCapRefresh)}`
+        );
+        check(
+          "remember cap handler refresh reply suggests consolidate_memories",
+          replyCapRefresh.includes("consolidate_memories"),
+          `reply=${JSON.stringify(replyCapRefresh)}`
+        );
+        check(
+          "remember cap handler refresh creates no duplicate: reopened count still 3",
+          typeof realOverScopeCap === "function" && reopenCapCount() === 3,
+          `typeof overScopeCap=${typeof realOverScopeCap} count=${reopenCapCount()}`
+        );
+      }
+    } finally {
+      for (const p of [rememberCapDbPath, rememberCapDbPath + "-wal", rememberCapDbPath + "-shm"]) rmSync(p, { force: true });
     }
   }
 

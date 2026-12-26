@@ -44,7 +44,7 @@ Three mechanics ported from the old keyword-based `opencode-memory-plugin`
   global — the same text in another scope updates the one entry.
 - **Pinning**: `recall` ranks by score, with pin breaking exact ties only.
   Pinned entries rank first within each session-start preload section (the
-  repo section renders before global) and are never auto-evicted.
+  repo section renders before global).
   Set via `remember(..., pin:true)` or the `pin_memory` tool.
 - **Near-duplicate supersession** (beyond exact-hash dedupe): on remember,
   the new row is compared against active rows in the SAME scope with
@@ -58,9 +58,12 @@ Three mechanics ported from the old keyword-based `opencode-memory-plugin`
   (`mine --auto-import`, `backfill --import`) never re-activate hidden rows.
   Unrelated facts, cross-scope paraphrases, and short
   facts contained in long ones do not merge.
-- **Per-scope caps**: each scope holds at most `DEFAULT_SCOPE_CAP` (500)
-  entries. New inserts past the cap evict the oldest **unpinned** entries
-  (by `created_at`), vectors included. Superseded rows don't count.
+- **Per-scope soft caps**: `DEFAULT_SCOPE_CAP` (500) active entries per scope
+  is a warning threshold, not a deletion policy — nothing is ever deleted
+  automatically. Past the cap, `remember_memory` warns in its reply and
+  suggests `consolidate_memories`; the miner warns likewise. Superseded rows
+  don't count toward the cap. Note `list_memories` still returns at most 500
+  rows per call, so an over-cap scope cannot be fully enumerated in one call.
 
 `recall_memory`/`forget_memory` share one JOIN loader (`lib/vectors.mjs`):
 memories + vectors in a single query, decoded once, cached in memory keyed
@@ -103,10 +106,10 @@ embedder and chat model are never resident at the same time (mutual
 
 | Tool | Purpose |
 | ---- | ------- |
-| `remember_memory` | Save a durable fact (`text` headline max 300 chars, `detail?` for reasons/evidence, `scope` default global, `tags`, `pin?`). Only what stays true in six months — never progress status, branch names, credentials, or repo-readable facts. Secret values are rejected (known key formats, secret word plus a mixed/long-random value, bearer values, credentialed URLs, private key blocks); plain words about secrets are fine, but plain-word or multi-word passphrases ("my password is swordfish"), values stated more than ten tokens away from a secret word, word-word-NNN slug passphrases after key/token words (password cores still refuse them), short mixed values under 6 chars, 4-digit numeric PINs, letters-only values up to 23 chars, 10–16 character hex values after non-password secret words, and camelCase Word+digits values (such as ProdKey2024) after key/token words are not caught; 3-label hostnames after "bearer" may be falsely refused. Same text refreshes instead of duplicating; new entries past the 500/scope cap evict oldest unpinned. Past changes auto-classify as events (searchable, not preloaded). Renamed from `remember`. |
+| `remember_memory` | Save a durable fact (`text` headline max 300 chars, `detail?` for reasons/evidence, `scope` default global, `tags`, `pin?`). Only what stays true in six months — never progress status, branch names, credentials, or repo-readable facts. Secret values are rejected (known key formats, secret word plus a mixed/long-random value, bearer values, credentialed URLs, private key blocks); plain words about secrets are fine, but plain-word or multi-word passphrases ("my password is swordfish"), values stated more than ten tokens away from a secret word, word-word-NNN slug passphrases after key/token words (password cores still refuse them), short mixed values under 6 chars, 4-digit numeric PINs, letters-only values up to 23 chars, 10–16 character hex values after non-password secret words, and camelCase Word+digits values (such as ProdKey2024) after key/token words are not caught; 3-label hostnames after "bearer" may be falsely refused. Same text refreshes instead of duplicating; past the 500/scope soft cap nothing is deleted — the reply warns and suggests `consolidate_memories`. Past changes auto-classify as events (searchable, not preloaded). Renamed from `remember`. |
 | `recall_memory` | Semantic search over memories (`query`, `scope?`, `limit?`). Ranked by relevance score (pin breaks ties); returns headline + detail + kind. Renamed from `recall`. |
 | `forget_memory` | Delete by `id` only (id wins if both are given). A `query` alone lists 3 candidate matches with ids (scope-diversity preference, like recall) and deletes nothing — call again with the chosen `id`. Renamed from `forget`. |
-| `pin_memory` | Pin/unpin by `id` (`pinned` default true). Pinned ranks first within each preload section, exempt from eviction; in recall, pin breaks score ties. |
+| `pin_memory` | Pin/unpin by `id` (`pinned` default true). Pinned ranks first within each preload section; in recall, pin breaks score ties. |
 | `list_memories` | Filterable browse (`scope?`, `tag?`, `limit?`), no embedding. |
 | `consolidate_memories` | On-demand LLM pass: dedupe, merge near-duplicates, flag contradictions. |
 | `bootstrap_instructions` | Draft a muse-instructions.md from project memories + top session hits. Text only — never writes into repos. |
@@ -152,7 +155,7 @@ JSON, runs every candidate through the full gate
 narrative, dangling-subject, prompt-echo), then stages survivors to
 `mined-staging.json` for approval (default). `--auto-import` stores survivors
 at/above `--min-confidence` (default 0.85) directly through the same
-upsert + supersede + cap path as `remember_memory`; `--import` imports a
+upsert + supersede path as `remember_memory` (warning past the soft cap after the batch); `--import` imports a
 staging file. `mined.json` tracks processed `session:checkpoint` ids so
 nothing is reprocessed. On-device: no network, no AI credits.
 
@@ -209,7 +212,7 @@ lib/read.mjs           read-only session store readers (copied from session-sear
 lib/chunk.mjs          sliding-window chunking + keying/hashing (copied)
 lib/embed.mjs          local embedding, model path from env (copied + repointed)
 lib/preload.mjs         session-start hook: repo resolution, selection, budget, join fallback
-lib/store.mjs          sqlite memories + vectors (content-hash upsert, pinned, scope caps)
+lib/store.mjs          sqlite memories + vectors (content-hash upsert, pinned, soft-cap reporting)
 lib/search.mjs         brute-force dot-product search + per-scope cap
 lib/vectors.mjs        fill missing vectors (shared by recall, forget)
 lib/synthesize.mjs     lazy Qwen3.5-4B chat context, budgeted prompts
@@ -232,30 +235,6 @@ embedding model changed. Re-embed the store in place:
 cd ~/.copilot/extensions/memory
 node scripts/backfill.mjs --reembed
 ```
-
-## Future improvements
-
-Each item is a self-contained prompt. To use one, ask Copilot: "Implement
-future improvement 1 from the README."
-
-- Do one item per branch, and remove it from this list in the same change.
-- "Suggested approach" is a starting point, not a specification. A simpler
-  change that meets "Done when" is fine.
-
-### 1. Do not silently delete old memories (low priority)
-
-**Problem.** `enforceScopeCap` in `lib/store.mjs` permanently deletes the oldest
-unpinned memories once a scope passes 500. The oldest are often the basic facts.
-This only matters once a scope gets close to 500; `list_memories` with a `scope`
-and `limit: 500` shows how close it is.
-
-**Suggested approach.** Stop deleting. When a scope is over the cap, have
-`remember_memory` say so in its reply and suggest `consolidate_memories`. Check
-`scripts/mine.mjs`, which calls the same function.
-
-**Done when.** Adding memory 501 deletes nothing and the reply mentions the cap.
-Update the cap tests in `scripts/test-memory.mjs` and the "Per-scope caps" text
-in this README.
 
 ## License
 
