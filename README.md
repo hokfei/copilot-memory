@@ -232,6 +232,89 @@ cd ~/.copilot/extensions/memory
 node scripts/backfill.mjs --reembed
 ```
 
+## Future improvements
+
+Each item is a self-contained prompt. To use one, ask Copilot: "Implement
+future improvement 1 from the README."
+
+- Do one item per branch, and remove it from this list in the same change.
+- "Suggested approach" is a starting point, not a specification. A simpler
+  change that meets "Done when" is fine.
+
+### 1. Rank recall by relevance, not by pin
+
+**Problem.** `searchMemories` in `lib/search.mjs` sorts every pinned memory
+above every unpinned one, whatever the scores. With 5 pinned global memories and
+the default limit of 5, recall returns only those 5 and misses an exact match.
+`forget_memory` by query takes the first result of the same function, so it can
+select an unrelated pinned memory.
+
+**Suggested approach.** Sort by score and use the pin only to break ties. Keep
+pinned memories first in the session-start preload (`lib/preload.mjs`) and
+exempt from eviction, which is where pinning helps.
+
+**Also update.** The "pinned ranks first despite lower score" test in
+`scripts/test-memory.mjs`, the `pin_memory` description and reply in
+`extension.mjs`, and the README lines that say pinned entries rank first in
+recall.
+
+**Done when.** With 5 unrelated pinned memories and one unpinned exact match, a
+search with limit 5 returns the exact match first, and a search with limit 1
+returns only the exact match.
+
+### 2. Never delete a memory that was not shown first
+
+**Problem.** `forget_memory` with `query` and `confirm: true` in the same call
+deletes the top match without showing it. A wrong match is lost for good.
+
+**Suggested approach.** Do item 1 first. Then make a query only list the best 3
+matches with their ids, and delete only by `id`. Remove the `confirm` parameter.
+
+**Also update.** The `forget_memory` description in `extension.mjs` and its row
+in the Tools table.
+
+**Done when.** No call that passes only a query deletes anything, and deleting
+by `id` still works.
+
+### 3. Refuse secret values, not words about secrets
+
+**Problem.** `looksSecret` in `lib/quality.mjs` rejects any text containing a
+word such as "token", "password" or "credential", so ordinary facts cannot be
+saved. Background: the filter came in with
+[#1](https://github.com/hokfei/copilot-memory/pull/1).
+
+**Suggested approach.** For `remember_memory`, look for an actual value: known
+key formats (`sk-`, `ghp_`, `AKIA`), a secret word followed by `=`, `:` or "is"
+and then a string that mixes letters and digits or is long and random, a bearer
+value, a URL with a password in it, or a private key block. Keep the strict word
+filter for `scripts/mine.mjs` and `scripts/backfill.mjs`, where text is
+extracted in bulk.
+
+**Done when.** The existing "rejects ..." secret tests still pass, and these are
+accepted:
+
+- "The design system stores each colour as a design token"
+- "Password reset emails are sent by the notifications service"
+- "The API key is stored in the system keychain"
+
+Known gap to mention in the README: a plain-word password ("my password is
+swordfish") is not caught.
+
+### 4. Do not silently delete old memories (low priority)
+
+**Problem.** `enforceScopeCap` in `lib/store.mjs` permanently deletes the oldest
+unpinned memories once a scope passes 500. The oldest are often the basic facts.
+This only matters once a scope gets close to 500; `list_memories` with a `scope`
+and `limit: 500` shows how close it is.
+
+**Suggested approach.** Stop deleting. When a scope is over the cap, have
+`remember_memory` say so in its reply and suggest `consolidate_memories`. Check
+`scripts/mine.mjs`, which calls the same function.
+
+**Done when.** Adding memory 501 deletes nothing and the reply mentions the cap.
+Update the cap tests in `scripts/test-memory.mjs` and the "Per-scope caps" text
+in this README.
+
 ## License
 
 MIT
