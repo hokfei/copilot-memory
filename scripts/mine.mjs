@@ -36,7 +36,7 @@ import {
   upsertMemory,
   insertVector,
   applySupersession,
-  enforceScopeCap,
+  overScopeCap,
   DEFAULT_SCOPE_CAP,
 } from "../lib/store.mjs";
 import { embedDocuments, disposeEmbedder } from "../lib/embed.mjs";
@@ -186,8 +186,13 @@ export async function importStaged(items, minConfidence = 0) {
       });
       insertVector(db, id, vecs[i]);
       applySupersession(db, id, it.text, it.scope || "global");
-      enforceScopeCap(db, it.scope || "global", DEFAULT_SCOPE_CAP);
     });
+    for (const scope of new Set(eligible.map((it) => normalizeScope(it.scope || "global")))) {
+      const over = overScopeCap(db, scope, DEFAULT_SCOPE_CAP);
+      if (over > 0) {
+        console.warn(`warning: scope '${scope}' is over the ${DEFAULT_SCOPE_CAP}-entry soft cap by ${over} — nothing was deleted; run consolidate_memories to merge near-duplicates`);
+      }
+    }
   } finally {
     db.close();
   }
