@@ -103,7 +103,7 @@ embedder and chat model are never resident at the same time (mutual
 
 | Tool | Purpose |
 | ---- | ------- |
-| `remember_memory` | Save a durable fact (`text` headline max 300 chars, `detail?` for reasons/evidence, `scope` default global, `tags`, `pin?`). Only what stays true in six months — never progress status, branch names, credentials, or repo-readable facts. Secrets rejected. Same text refreshes instead of duplicating; new entries past the 500/scope cap evict oldest unpinned. Past changes auto-classify as events (searchable, not preloaded). Renamed from `remember`. |
+| `remember_memory` | Save a durable fact (`text` headline max 300 chars, `detail?` for reasons/evidence, `scope` default global, `tags`, `pin?`). Only what stays true in six months — never progress status, branch names, credentials, or repo-readable facts. Secret values are rejected (known key formats, secret word plus a mixed/long-random value, bearer values, credentialed URLs, private key blocks); plain words about secrets are fine, but plain-word or multi-word passphrases ("my password is swordfish"), values stated more than ten tokens away from a secret word, word-word-NNN slug passphrases after key/token words (password cores still refuse them), short mixed values under 6 chars, 4-digit numeric PINs, letters-only values up to 23 chars, 10–16 character hex values after non-password secret words, and camelCase Word+digits values (such as ProdKey2024) after key/token words are not caught; 3-label hostnames after "bearer" may be falsely refused. Same text refreshes instead of duplicating; new entries past the 500/scope cap evict oldest unpinned. Past changes auto-classify as events (searchable, not preloaded). Renamed from `remember`. |
 | `recall_memory` | Semantic search over memories (`query`, `scope?`, `limit?`). Ranked by relevance score (pin breaks ties); returns headline + detail + kind. Renamed from `recall`. |
 | `forget_memory` | Delete by `id` only (id wins if both are given). A `query` alone lists 3 candidate matches with ids (scope-diversity preference, like recall) and deletes nothing — call again with the chosen `id`. Renamed from `forget`. |
 | `pin_memory` | Pin/unpin by `id` (`pinned` default true). Pinned ranks first within each preload section, exempt from eviction; in recall, pin breaks score ties. |
@@ -242,31 +242,7 @@ future improvement 1 from the README."
 - "Suggested approach" is a starting point, not a specification. A simpler
   change that meets "Done when" is fine.
 
-### 1. Refuse secret values, not words about secrets
-
-**Problem.** `looksSecret` in `lib/quality.mjs` rejects any text containing a
-word such as "token", "password" or "credential", so ordinary facts cannot be
-saved. Background: the filter came in with
-[#1](https://github.com/hokfei/copilot-memory/pull/1).
-
-**Suggested approach.** For `remember_memory`, look for an actual value: known
-key formats (`sk-`, `ghp_`, `AKIA`), a secret word followed by `=`, `:` or "is"
-and then a string that mixes letters and digits or is long and random, a bearer
-value, a URL with a password in it, or a private key block. Keep the strict word
-filter for `scripts/mine.mjs` and `scripts/backfill.mjs`, where text is
-extracted in bulk.
-
-**Done when.** The existing "rejects ..." secret tests still pass, and these are
-accepted:
-
-- "The design system stores each colour as a design token"
-- "Password reset emails are sent by the notifications service"
-- "The API key is stored in the system keychain"
-
-Known gap to mention in the README: a plain-word password ("my password is
-swordfish") is not caught.
-
-### 2. Do not silently delete old memories (low priority)
+### 1. Do not silently delete old memories (low priority)
 
 **Problem.** `enforceScopeCap` in `lib/store.mjs` permanently deletes the oldest
 unpinned memories once a scope passes 500. The oldest are often the basic facts.
